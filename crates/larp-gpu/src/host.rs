@@ -13161,6 +13161,13 @@ impl Host {
             self.settle(submitted, WHY_POOL);
             crate::descriptor::remake_placed_in(&slots, &heaps)
         };
+        // Flush already-completed retired resources (including view slots just
+        // cleared by `remake_placed_in` and old pool members from landed flights)
+        // before `replaced_looked` checks remaining heap refcounts.
+        bury(finished());
+        if let Some(reaper) = completion_reaper() {
+            let _ = reaper.flush_ready(std::time::Duration::from_millis(50));
+        }
         crate::poolheap::replaced_looked(now, &heaps, &let_go);
     }
 

@@ -160,11 +160,18 @@ struct Ended {
     left: usize,
 }
 
-/// The looks made for the slots of a replaced layout, the second this long
-/// after the first and each later one that much longer after the one before:
-/// the last is 45 seconds after the first.
-const LOOKS: u64 = 10;
-const LOOK_AGAIN_MS: u64 = 1000;
+/// Backoff delays (ms) between looks for view slots still holding a replaced
+/// alias pool layout. Starts aggressively (100 ms -> 2 s across the first five
+/// retries) so resolution/upscaler mode switches reclaim old 600+ MB pools
+/// quickly instead of overlapping in VRAM for 15+ s, while preserving the same
+/// 45 s total span before giving up.
+const LOOK_DELAYS_MS: &[u64] = &[100, 150, 250, 500, 1_000, 2_000, 3_000, 5_000, 8_000, 10_000, 15_000];
+const LOOKS: u64 = LOOK_DELAYS_MS.len() as u64 + 1;
+
+fn look_delay_ms(looks: u64) -> u64 {
+    let idx = looks.saturating_sub(1) as usize;
+    LOOK_DELAYS_MS.get(idx).copied().unwrap_or(15_000)
+}
 
 #[derive(Default)]
 struct State {
@@ -208,7 +215,7 @@ impl State {
             if let Some(slots) = slots(r) {
                 r.slots += slots;
                 r.looks += 1;
-                r.due = now + LOOK_AGAIN_MS * r.looks;
+                r.due = now + look_delay_ms(r.looks);
             }
         }
         let mut ended = self.ended(&left);
@@ -358,6 +365,12 @@ pub(crate) fn replaced_due(now: u64) -> Option<Vec<usize>> {
     (!heaps.is_empty()).then_some(heaps)
 }
 
+/// Whether at least one replaced alias pool layout is waiting to be reclaimed
+/// (or a newer pool placement has not yet been swept by [`replaced_due`]).
+pub(crate) fn has_replaced() -> bool {
+    DUE.load(Relaxed) != u64::MAX || OLDEST.load(Relaxed) < crate::regions::pool_placements()
+}
+
 /// The slots that showed resources in `heaps` ([`replaced_due`]'s at `now`)
 /// were looked for, and as many as `slots` has for each let go of them. A
 /// layout's heaps are let go here with the last resource in them, or after
@@ -481,8 +494,8 @@ mod replaced_tests {
 
         // Its slots let go of two resources; the third is still there.
         assert!(s.looked(500, |_| Some(2), |_| 1).is_empty());
-        assert_eq!((s.replaced[0].slots, s.replaced[0].looks, s.replaced[0].due), (2, 1, 500 + LOOK_AGAIN_MS));
-        let ended = s.looked(1500, |_| Some(1), |_| 0);
+        assert_eq!((s.replaced[0].slots, s.replaced[0].looks, s.replaced[0].due), (2, 1, 500 + look_delay_ms(1)));
+        let ended = s.looked(500 + look_delay_ms(1), |_| Some(1), |_| 0);
         assert_eq!(ended.iter().map(|e| (e.left, e.layout.slots, e.layout.looks)).collect::<Vec<_>>(), [(0, 3, 2)]);
         assert_eq!(placements(&s).1, []);
     }
@@ -498,7 +511,7 @@ mod replaced_tests {
         let mut now = 0;
         for look in 1..LOOKS {
             assert!(s.looked(now, of_first, |_| 1).is_empty(), "look {look}");
-            assert_eq!(s.replaced[0].due, now + look * LOOK_AGAIN_MS);
+            assert_eq!(s.replaced[0].due, now + look_delay_ms(look));
             now = s.replaced[0].due;
         }
         assert_eq!(now, 45_000);
@@ -506,6 +519,18 @@ mod replaced_tests {
         assert_eq!(ended.iter().map(|e| (e.layout.placement, e.layout.looks, e.left)).collect::<Vec<_>>(), [(1, LOOKS, 1)]);
         assert_eq!(placements(&s).1, [2]);
         assert_eq!((s.replaced[0].looks, s.replaced[0].due), (0, 0));
+    }
+
+    #[test]
+    fn first_looks_retry_quickly_within_two_seconds() {
+        let mut s = laid_out(&[(POOL, 1)]);
+        s.replace(2, &[POOL]);
+        let mut now = 0;
+        for _ in 0..5 {
+            assert!(s.looked(now, |_| Some(0), |_| 1).is_empty());
+            now = s.replaced[0].due;
+        }
+        assert_eq!(now, 2_000);
     }
 }
 
